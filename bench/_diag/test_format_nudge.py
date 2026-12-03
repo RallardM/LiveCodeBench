@@ -125,7 +125,7 @@ for first, second, label, flags, want_kind, want_missing, want_out, first_cut in
     os.makedirs(tmp, exist_ok=True)
     for name, val in flags.items():
         setattr(ha, name, val)
-    nudge_cap = "cap-1024" if ha.NUDGE_CAP_ENABLED else "cap-4096"
+    nudge_cap = "cap-1024" if ha.NUDGE_CAP_ENABLED else "cap-12288"
     fake = FakeRun(first, second)
     ha.run_dsh = fake
     rec = make_runner(tmp).generate("math-easy-test", 0,

@@ -47,6 +47,11 @@ NO_CAP = 10 ** 9
 # instead of the item's full cap.
 NUDGE_CAP = 1024
 NUDGE_CAP_ENABLED = False
+# The nudge turn keeps a running reasoning trace, so the item's per-tier cap is not
+# enough room to finish reasoning AND write the answer: with a hard cap the model
+# runs out mid-thought and the turn ends with no answer. Give the nudge turn a fixed
+# cap safely above every tier so it always has room to finish and answer.
+NUDGE_TURN_CAP = 12288
 # Option C (off by default): when the nudge turn is cut off as well, recover the
 # answer from the first turn's thinking trace and grade it.
 RECOVERY_ENABLED = False
@@ -463,7 +468,7 @@ class AgentRunner:
                 ask = (EXHAUSTION_NOTE + fmt[1]) if cut_off else fmt[1]
                 left = max(120.0, timeout_s - (time.time() - t0))
                 tail2 = ["--profile", "headless", "--patch",
-                         self.patch_for(NUDGE_CAP if NUDGE_CAP_ENABLED else cap,
+                         self.patch_for(NUDGE_CAP if NUDGE_CAP_ENABLED else NUDGE_TURN_CAP,
                                         thinking_off=True)]
                 for extra in self.extra_patches:
                     tail2 += ["--patch", extra]
