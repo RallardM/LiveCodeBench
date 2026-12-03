@@ -29,7 +29,8 @@ import zlib
 import requests
 
 from . import state
-from .extract import extract_mcq_letter, last_boxed
+from .extract import (extract_code, extract_mcq_letter, extract_top_answer,
+                      last_boxed)
 from .generate import auth_headers, generate_one
 
 DEFAULT_HOME = os.path.join("bench", "_dsh_home")
@@ -40,6 +41,15 @@ SUSPECT_WORDS = ("huggingface", ".cache", "eval_results", "generations.jsonl",
                  "sample_ids", "lcb_bench", "lcbbench", "_dsh_home", "hf_token",
                  "load_dataset")
 NO_CAP = 10 ** 9
+# The nudge turn gets its own small, fixed output cap so a runaway nudge cannot
+# burn a full turn's budget: the model is only asked to write the final answer.
+# Option C (off by default): when enabled, the nudge turn runs under this fixed cap
+# instead of the item's full cap.
+NUDGE_CAP = 1024
+NUDGE_CAP_ENABLED = False
+# Option C (off by default): when the nudge turn is cut off as well, recover the
+# answer from the first turn's thinking trace and grade it.
+RECOVERY_ENABLED = False
 
 AGENT_ADDENDUM = (
     "\n\n---\nThis is an evaluation. You are in an empty working directory and may "
@@ -48,6 +58,18 @@ AGENT_ADDENDUM = (
     "do not read files outside this directory. When you are finished, your final "
     "message must contain the answer in exactly the format the task asks for - "
     "only that final message is graded."
+)
+
+# A thinking model can spend the whole per-turn output budget on reasoning and be
+# cut off before it has written an answer: the final message is then empty, which
+# is not a formatting lapse but a turn that never got to the answer. The reminder
+# for that case says so, because asking it to "fix the format" invites a second
+# turn that reasons its way to the cap again.
+EXHAUSTION_NOTE = (
+    "Your previous turn ran out of room while you were still working, so it ended "
+    "without an answer. Do not think or re-derive: use the work already in this "
+    "conversation. Write only the final answer now, in the exact required format "
+    "for this item kind. "
 )
 
 INSTALL_HELP = (
@@ -94,10 +116,12 @@ def yaml_str(value):
     return json.dumps(str(value))
 
 
-def write_patch(path, base_url, model_id, cap, ctx, web=False):
+def write_patch(path, base_url, model_id, cap, ctx, web=False, thinking_off=False):
     """The bench overlay for dsh: one provider at the bench's own server, made the
     default model, session titles off (they cost an extra model call), web tools
-    off unless asked for."""
+    off unless asked for. When thinking_off the provider's chat template is set to
+    enable_thinking: false so that turn writes its reasoning into the answer content
+    instead of a separate reasoning block (used by the nudge turn)."""
     lines = [
         "- id: llm-pi-ai",
         "  config:",
@@ -112,6 +136,13 @@ def write_patch(path, base_url, model_id, cap, ctx, web=False):
         "        compat:",
         "          maxTokensField: max_tokens",
         "          supportsDeveloperRole: false",
+    ]
+    if thinking_off:
+        lines += [
+            "          chatTemplateKwargs:",
+            "            enable_thinking: false",
+        ]
+    lines += [
         "        models:",
         f"          - id: {yaml_str(model_id)}",
         "- id: agent-default-model",
@@ -166,7 +197,8 @@ def parse_events(text):
     the turn ended."""
     ev = {"session_id": None, "steps": 0, "in_tok": 0, "out_tok": 0, "reason": None,
           "error": None, "texts": [], "final": None, "calls": [], "tool_ok": 0,
-          "tool_err": 0, "bad_lines": 0}
+          "tool_err": 0, "bad_lines": 0, "turns": 0, "truncated": False,
+          "thinking_chars": 0, "thinking_text": ""}
     for line in (text or "").splitlines():
         line = line.strip()
         if not line:
@@ -191,9 +223,15 @@ def parse_events(text):
             elif phase == "turn_end":
                 reason = e.get("reason") or {}
                 ev["reason"] = reason.get("kind")
+                ev["turns"] += 1
+                if reason.get("kind") == "max-tokens":
+                    ev["truncated"] = True
                 if reason.get("kind") == "error":
                     err = reason.get("error")
                     ev["error"] = (err.get("message") if isinstance(err, dict) else None) or str(err)
+        elif kind == "thinking":
+            ev["thinking_chars"] += len(e.get("text") or "")
+            ev["thinking_text"] += e.get("text") or ""
         elif kind == "text":
             ev["texts"].append(e.get("text") or "")
         elif kind == "tool_call":
@@ -227,30 +265,84 @@ def find_suspects(calls):
     return hits
 
 
+def _recover_math(text):
+    """The math answer read off a raw text (such as a thinking trace) as \\boxed{...},
+    or "" when no boxed answer is there."""
+    boxed = last_boxed(text)
+    return "\\boxed{{{}}}".format(boxed) if boxed is not None else ""
+
+
+def _recover_mcq(text, n_opts):
+    """The mcq answer read off a raw text as "Answer: X", or "" when none is there."""
+    letter = extract_mcq_letter(text, n_opts)
+    return "Answer: {}".format(letter) if letter else ""
+
+
+def _recover_top(text):
+    """The top answer read off a raw text (an assert line or a code block), or ""."""
+    return extract_top_answer(text) or ""
+
+
+def _recover_exec(text):
+    """The exec answer read off a raw text as an [ANSWER] block, or "" when none can
+    be read. Prefers an existing [ANSWER] block, then a real assertion line, then
+    any line carrying a comparison."""
+    text = text or ""
+    if "[ANSWER]" in text:
+        block = text.split("[ANSWER]", 1)[1]
+        block = block.split("[/ANSWER]", 1)[0].strip()
+        if "==" in block:
+            return "[ANSWER] " + block + " [/ANSWER]"
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip() and "==" in ln]
+    if not lines:
+        return ""
+    assert_lines = [ln for ln in lines if ln.startswith("assert")]
+    pick = (assert_lines or lines)[-1]
+    return "[ANSWER] " + pick + " [/ANSWER]"
+
+
+def _recover_codegen(text):
+    """The codegen answer read off a raw text as a python code block, or "" when the
+    text has no fenced code block to recover."""
+    text = text or ""
+    if text.count("```") < 2:
+        return ""
+    code = extract_code(text, "auto")
+    if not code:
+        return ""
+    return "```python\n" + code + "\n```"
+
+
 def fmt_for_kind(kind, payload=None):
-    """(check, reminder) for the answer format of one item kind, or None. The agent's
-    final message is the graded answer, so if it forgot the required format (for
-    example it saved the solution to a file and only said so) the runner sends one
-    reminder in the same session. That is interface, not help: the content is the
-    agent's own."""
+    """(check, reminder, extractor) for the answer format of one item kind, or None.
+    The agent's final message is the graded answer, so if it forgot the required
+    format (for example it saved the solution to a file and only said so) the runner
+    sends one reminder in the same session. That is interface, not help: the content
+    is the agent's own. `extractor` reads the answer off a raw text (such as the
+    thinking trace of a turn that was cut off before it could write the answer) and
+    returns it in the required format, or "" when nothing valid is there."""
     if kind == "codegen":
         return (lambda t: (t or "").count("```") >= 2,
                 "Your last message did not contain the final solution in the required format. "
                 "Reply now with ONLY the complete final solution inside a single ```python "
-                "fenced code block, exactly as the task asked.")
+                "fenced code block, exactly as the task asked.",
+                _recover_codegen)
     if kind in ("exec", "execb"):
         return (lambda t: "[ANSWER]" in (t or "") and "==" in (t or ""),
                 "Your last message did not contain the answer in the required format. Reply now "
                 "with ONLY the completed assertion(s) inside [ANSWER] and [/ANSWER] tags, as the "
-                "task asked.")
+                "task asked.",
+                _recover_exec)
     if kind in ("top", "topb"):
         return (lambda t: "assert" in (t or ""),
                 "Your last message did not contain the completed assertion. Reply now with ONLY "
-                "the finished assert statement(s) in a python code block, as the task asked.")
+                "the finished assert statement(s) in a python code block, as the task asked.",
+                _recover_top)
     if kind == "math":
         return (lambda t: last_boxed(t) is not None,
                 "Your last message did not contain the final answer in the required format. "
-                "Reply now with ONLY your final answer inside \\boxed{}.")
+                "Reply now with ONLY your final answer inside \\boxed{}.",
+                _recover_math)
     if kind == "mcq":
         try:
             n_opts = int(json.loads(payload).get("n_options", 10)) if payload else 10
@@ -258,7 +350,8 @@ def fmt_for_kind(kind, payload=None):
             n_opts = 10
         return (lambda t: bool(extract_mcq_letter(t, n_opts)),
                 "Your last message did not end with the answer in the required format. Reply now "
-                "with ONLY a last line of exactly: Answer: X (X = the letter of the correct option).")
+                "with ONLY a last line of exactly: Answer: X (X = the letter of the correct option).",
+                lambda t: _recover_mcq(t, n_opts))
     return None
 
 
@@ -313,14 +406,16 @@ class AgentRunner:
         self.aborted = None
         self.base_timeout_s = float(args.harness_timeout) * 60.0
 
-    def patch_for(self, cap):
+    def patch_for(self, cap, thinking_off=False):
         with self.lock:
-            if cap not in self.patches:
-                path = os.path.abspath(os.path.join(self.patch_dir, f"cap-{cap}.yml"))
+            key = (cap, thinking_off)
+            if key not in self.patches:
+                name = f"cap-{cap}" + ("-nothink" if thinking_off else "") + ".yml"
+                path = os.path.abspath(os.path.join(self.patch_dir, name))
                 write_patch(path, self.args.base_url, self.model_id, cap, self.ctx,
-                            web=self.args.harness_web)
-                self.patches[cap] = path
-            return self.patches[cap]
+                            web=self.args.harness_web, thinking_off=thinking_off)
+                self.patches[key] = path
+            return self.patches[key]
 
     def _event_file(self, qid):
         safe = re.sub(r"[^A-Za-z0-9._-]+", "_", str(qid))[:80]
@@ -329,8 +424,15 @@ class AgentRunner:
 
     def generate(self, qid, si, messages, cap, deadline=None, fmt=None):
         """One item -> a generation record shaped like generate_one's. fmt =
-        (check, reminder) from fmt_for_kind: one reminder turn when the final
-        message misses the required answer format."""
+        (check, reminder, extractor) from fmt_for_kind: one reminder turn when the
+        final message misses the required answer format - including when the turn was
+        cut off at the output cap before it had written any answer. By default the
+        reminder turn keeps the item's full cap and its own answer is graded; with
+        NUDGE_CAP_ENABLED it runs under the small fixed cap, and with
+        RECOVERY_ENABLED the answer is recovered from the first turn's thinking
+        trace if the nudge turn is cut off as well. The nudge (reminder) turn always
+        runs with thinking disabled (chat_template_kwargs enable_thinking: false) so
+        it writes the final answer instead of reasoning again."""
         if self.aborted:
             return None
         timeout_s = self.base_timeout_s
@@ -343,22 +445,44 @@ class AgentRunner:
         work = tempfile.mkdtemp(prefix="lcb-dsh-")
         t0 = time.time()
         nudged = False
+        nudge_kind = None
+        first_thinking = ""
+        recovered_final = None
         try:
             out, err, code, timed_out = run_dsh(self.cmd, tail, build_task(messages),
                                                 work, self.env, timeout_s)
             ev = parse_events(out)
             first_final = ev["final"] if ev["final"] is not None else (
                 ev["texts"][-1] if ev["texts"] else "")
-            if (fmt and not timed_out and ev["session_id"] and ev["reason"] == "completed"
+            cut_off = ev["reason"] == "max-tokens"
+            first_thinking = ev["thinking_text"]
+            if (fmt and not timed_out and ev["session_id"] and ev["reason"] in ("completed", "max-tokens")
                     and not fmt[0](first_final)):
                 nudged = True
+                nudge_kind = "truncated" if cut_off else "format"
+                ask = (EXHAUSTION_NOTE + fmt[1]) if cut_off else fmt[1]
                 left = max(120.0, timeout_s - (time.time() - t0))
-                tail2 = tail[:-2] + ["--session-id", ev["session_id"], "--json", "-"]
-                out2, err2, code2, timed_out = run_dsh(self.cmd, tail2, fmt[1], work,
+                tail2 = ["--profile", "headless", "--patch",
+                         self.patch_for(NUDGE_CAP if NUDGE_CAP_ENABLED else cap,
+                                        thinking_off=True)]
+                for extra in self.extra_patches:
+                    tail2 += ["--patch", extra]
+                tail2 += ["--session-id", ev["session_id"], "--json", "-"]
+                out2, err2, code2, timed_out = run_dsh(self.cmd, tail2, ask, work,
                                                        self.env, left)
                 out = out + "\n" + out2
                 err = err2 or err
                 code = code2
+                ev2 = parse_events(out2)
+                nudge_final = ev2["final"] if ev2["final"] is not None else (
+                    ev2["texts"][-1] if ev2["texts"] else "")
+                if (RECOVERY_ENABLED and nudge_kind == "truncated"
+                        and ev2["reason"] == "max-tokens"
+                        and not fmt[0](nudge_final)):
+                    recovered = fmt[2](first_thinking)
+                    if recovered and fmt[0](recovered):
+                        recovered_final = recovered
+                        nudge_kind = "recovered"
         except Exception as exc:  # noqa: BLE001
             out, err, code, timed_out = "", f"{type(exc).__name__}: {exc}", -1, False
         finally:
@@ -370,8 +494,9 @@ class AgentRunner:
                 f.write(out)
         except OSError:
             pass
-        final = ev["final"] if ev["final"] is not None else (
-            ev["texts"][-1] if ev["texts"] else "")
+        final = (recovered_final if recovered_final is not None else
+                 (ev["final"] if ev["final"] is not None else
+                  (ev["texts"][-1] if ev["texts"] else "")))
         started = ev["session_id"] is not None
         failed = (not started) or ev["reason"] == "error" or (
             code not in (0, None) and ev["reason"] is None and not timed_out)
@@ -380,8 +505,10 @@ class AgentRunner:
             "steps": ev["steps"], "tool_calls": len(ev["calls"]),
             "tools": {}, "tool_errors": ev["tool_err"],
             "suspect": find_suspects(ev["calls"]), "exit_code": code,
-            "format_nudged": nudged,
+            "format_nudged": nudged, "nudge_kind": nudge_kind,
             "format_missing": bool(fmt and not fmt[0](final)),
+            "truncated_turn": ev["truncated"], "turns": ev["turns"],
+            "thinking_chars": ev["thinking_chars"],
         }
         for c in ev["calls"]:
             name = str(c.get("tool"))
@@ -421,6 +548,10 @@ def agent_summary(done, runner=None, version=None, args=None):
         "output_tokens": sum((r.get("completion_tokens") or 0) for r in done.values() if r.get("agent")),
         "no_tool_items": sum(1 for a in recs if not a["tool_calls"]),
         "format_reminders": sum(1 for a in recs if a.get("format_nudged")),
+        "reminders_after_cut_off": sum(1 for a in recs
+                                       if a.get("nudge_kind") in ("truncated", "recovered")),
+        "recovered": sum(1 for a in recs if a.get("nudge_kind") == "recovered"),
+        "cut_off_turns": sum(1 for a in recs if a.get("truncated_turn")),
         "format_still_missing": sum(1 for a in recs if a.get("format_missing")),
         "dsh_version": version,
     }
@@ -442,9 +573,14 @@ def print_agent_lines(summary):
           f" {summary['timeouts']} timeouts")
     if summary.get("format_reminders") or summary.get("format_still_missing"):
         print(f"      answer format: {summary.get('format_reminders', 0)} reminder(s) sent in-session"
-              f" because the final message lacked the required format,"
-              f" {summary.get('format_still_missing', 0)} item(s) still without it after that"
-              " (those score as wrong)")
+              f" because the final message lacked the required format"
+              f" ({summary.get('reminders_after_cut_off', 0)} of them after a turn was cut off at the"
+              f" output cap); {summary.get('recovered', 0)} recovered from the thinking trace after a"
+              f" re-cut-off nudge, {summary.get('format_still_missing', 0)} still without the format"
+              " after the reminder (those score as wrong)")
+    if summary.get("cut_off_turns"):
+        print(f"      output cap: {summary['cut_off_turns']} item(s) had a turn cut off at the"
+              " per-turn output cap before an answer was written")
     if summary["no_tool_items"] == summary["tasks"]:
         print("      the agent never used a tool: if that is not what you expect, check that"
               " llama-server was started with --jinja (tool calling) - python lcb_bench.py"
